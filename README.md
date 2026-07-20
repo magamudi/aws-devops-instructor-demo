@@ -503,7 +503,7 @@ Even when an old parameter remains, `01-deploy-v1.sh` treats a missing stack as 
 
 ---
 
-## Recommended Demonstration Sequence
+## Demonstration Sequence
 
 ```bash
 ./scripts/00-check-prerequisites.sh
