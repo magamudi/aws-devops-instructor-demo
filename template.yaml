@@ -1,0 +1,238 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: 'AWS DevOps instructor demo: IaC drift, Lambda canary deployment, rollback, release promotion, and automated remediation.'
+
+Parameters:
+  DemoName:
+    Type: String
+    Default: aws-devops-instructor-demo
+    AllowedPattern: '^[a-z0-9-]+$'
+    ConstraintDescription: DemoName must contain only lowercase letters, numbers, and hyphens.
+
+  ReleaseId:
+    Type: String
+    Default: v1
+    AllowedPattern: '^[A-Za-z0-9]+$'
+    ConstraintDescription: ReleaseId must contain only letters and numbers.
+
+  KnownGoodParameterName:
+    Type: String
+    Default: /instructor-demo/aws-devops-instructor-demo/known-good-version
+    AllowedPattern: '^/[A-Za-z0-9_.\-/]+$'
+    ConstraintDescription: Provide a valid absolute Systems Manager parameter name.
+    Description: Name of the externally managed SSM parameter containing the approved Lambda version.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures:
+      - x86_64
+    MemorySize: 128
+    Timeout: 10
+    Tags:
+      Purpose: InstructorDemo
+      DemoName: !Ref DemoName
+
+Resources:
+  DemoCodeDeployServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: CodeDeploy service role for Lambda canary traffic shifting
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codedeploy.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSCodeDeployRoleForLambda'
+      Tags:
+        - Key: Purpose
+          Value: InstructorDemo
+        - Key: DemoName
+          Value: !Ref DemoName
+
+  DemoVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.88.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${DemoName}-vpc'
+        - Key: Purpose
+          Value: InstructorDemo
+        - Key: DemoName
+          Value: !Ref DemoName
+
+  DemoSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: CloudFormation-managed security group for drift demonstration
+      VpcId: !Ref DemoVpc
+      SecurityGroupIngress:
+        - Description: Template-managed internal HTTP rule
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 10.88.0.0/16
+      SecurityGroupEgress:
+        - Description: Allow outbound traffic for demo purposes
+          IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub '${DemoName}-sg'
+        - Key: Purpose
+          Value: InstructorDemo
+        - Key: DemoName
+          Value: !Ref DemoName
+
+  DemoAppFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${DemoName}-app'
+      Description: Lambda application for canary deployment demonstrations
+      CodeUri: src/app/
+      Handler: app.handler
+      AutoPublishAlias: live
+      AutoPublishAliasAllProperties: true
+      AutoPublishCodeSha256: !Ref ReleaseId
+      DeploymentPreference:
+        Enabled: true
+        Type: Canary10Percent5Minutes
+        Role: !GetAtt DemoCodeDeployServiceRole.Arn
+        Alarms:
+          - !Ref AppErrorAlarm
+
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${DemoName}-app'
+      RetentionInDays: 1
+
+  AppErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${DemoName}-alias-errors'
+      AlarmDescription: Stops and rolls back the canary when the live alias emits an application error
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref DemoAppFunction
+        - Name: Resource
+          Value: !Sub '${DemoAppFunction}:live'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  RemediationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${DemoName}-remediation'
+      Description: Restores the live alias to the known-good Lambda version
+      CodeUri: src/remediation/
+      Handler: remediate.handler
+      Environment:
+        Variables:
+          TARGET_FUNCTION_NAME: !Ref DemoAppFunction
+          TARGET_ALIAS: live
+          KNOWN_GOOD_PARAMETER: !Ref KnownGoodParameterName
+      Policies:
+        - Statement:
+            - Sid: ReadKnownGoodVersion
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${KnownGoodParameterName}'
+            - Sid: ManageExactDemoAlias
+              Effect: Allow
+              Action:
+                - lambda:GetAlias
+                - lambda:UpdateAlias
+              Resource:
+                - !GetAtt DemoAppFunction.Arn
+                - !Sub '${DemoAppFunction.Arn}:live'
+
+  RemediationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${DemoName}-remediation'
+      RetentionInDays: 1
+
+  DemoHealthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${DemoName}-health-alarm'
+      AlarmDescription: Controlled alarm used for the EventBridge remediation demonstration
+      Namespace: AWSDevOpsInstructorDemo
+      MetricName: FailureCount
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  DemoHealthRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${DemoName}-alarm-to-remediation'
+      Description: Invokes remediation when the demo health alarm enters ALARM
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.cloudwatch
+        detail-type:
+          - CloudWatch Alarm State Change
+        detail:
+          alarmName:
+            - !Ref DemoHealthAlarm
+          state:
+            value:
+              - ALARM
+      Targets:
+        - Arn: !GetAtt RemediationFunction.Arn
+          Id: RemediationLambda
+          RetryPolicy:
+            MaximumRetryAttempts: 2
+            MaximumEventAgeInSeconds: 300
+
+  PermissionForEventBridgeToInvokeRemediation:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref RemediationFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DemoHealthRule.Arn
+
+Outputs:
+  DemoVpcId:
+    Value: !Ref DemoVpc
+  DemoSecurityGroupId:
+    Value: !Ref DemoSecurityGroup
+  DemoAppFunctionName:
+    Value: !Ref DemoAppFunction
+  DemoAppAliasArn:
+    Value: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${DemoAppFunction}:live'
+  AppErrorAlarmName:
+    Value: !Ref AppErrorAlarm
+  DemoHealthAlarmName:
+    Value: !Ref DemoHealthAlarm
+  EventBridgeRuleName:
+    Value: !Ref DemoHealthRule
+  KnownGoodVersionParameterName:
+    Description: Externally managed SSM parameter initialized by 01-deploy-v1.sh and updated only by 09-release-current-version.sh
+    Value: !Ref KnownGoodParameterName
+  RemediationFunctionName:
+    Value: !Ref RemediationFunction
+  CodeDeployRoleArn:
+    Value: !GetAtt DemoCodeDeployServiceRole.Arn
